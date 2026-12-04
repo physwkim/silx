@@ -43,7 +43,12 @@ from matplotlib.font_manager import FontProperties, findfont
 from rendercanvas.qt import QRenderWidget
 import pygfx as gfx
 import wgpu
-from pygfx.renderers.wgpu import register_wgpu_render_function
+from pygfx.renderers.wgpu import (
+    BaseShader,
+    Binding,
+    GfxTextureView,
+    register_wgpu_render_function,
+)
 from pygfx.renderers.wgpu.engine.blender import Blender
 from pygfx.renderers.wgpu.shaders.lineshader import LineShader
 from pygfx.renderers.wgpu.shaders.meshshader import MeshShader
@@ -59,6 +64,7 @@ from ...qt.inspect import isValid
 from ..._geometry import segmentTrianglesIntersection
 from ...utils.image import convertArrayToQImage
 from ...utils.matplotlib import rasterMathText
+from ....math.colormap import cmap
 from ._PlotFrameCore import PlotFrame2DCore
 from ._PlotImageFile import saveImageToFile
 from .utils import findDimToKeep, ensureAspectRatio, pickCurveIndices
@@ -878,6 +884,328 @@ class _PygfxCurveItem:
 # Image item ##################################################################
 
 
+def _shaderType(dtype: numpy.dtype) -> numpy.dtype:
+    """Type of the values the shader reads from a texture of dtype values"""
+    return numpy.dtype(f"{dtype.kind}{max(dtype.itemsize, 4)}")
+
+
+def _keysToValues(keys: numpy.ndarray, dtype: numpy.dtype) -> numpy.ndarray:
+    """Values of dtype for keys, unsigned integers in the order of the values"""
+    sign = numpy.uint64(1 << (8 * dtype.itemsize - 1))
+    unsigned = numpy.dtype(f"u{dtype.itemsize}")
+    if dtype.kind == "f":
+        return (
+            numpy.where(keys >= sign, keys - sign, ~keys).astype(unsigned).view(dtype)
+        )
+    if dtype.kind == "i":
+        return (keys ^ sign).astype(unsigned).view(dtype)
+    return keys.astype(dtype)
+
+
+def _packKeys(keys: numpy.ndarray, dtype: numpy.dtype) -> numpy.ndarray:
+    """Keys as (high, low) 32 bits words, 32 bits keys being the high word"""
+    keys = keys << numpy.uint64(64 - 8 * dtype.itemsize)
+    return numpy.stack((keys >> 32, keys & 0xFFFFFFFF), axis=-1).astype(numpy.uint32)
+
+
+def _bisect(predicate, low: numpy.ndarray, high: numpy.ndarray) -> numpy.ndarray:
+    """Smallest keys in (low, high] for which predicate holds, predicate being monotonic"""
+    while numpy.any(high - low > 1):
+        middle = low + (high - low) // 2
+        holds = predicate(middle)
+        high = numpy.where(holds, middle, high)
+        low = numpy.where(holds, low, middle)
+    return high
+
+
+class _ColormapMaterial(gfx.Material):
+    """Material applying a silx colormap to a scalar image in the shader"""
+
+    uniform_type = dict(
+        gfx.Material.uniform_type,
+        domain_start="2xu4",
+        base_index="u4",
+        nan_index="u4",
+        nb_steps="u4",
+    )
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._store.value_type = "f4"
+        self._store.lut = None
+        self._store.steps = None
+        self._lutColors = None
+        self._stepsParameters = None
+
+    @property
+    def value_type(self) -> str:
+        """Kind and size of the values the shader reads, e.g. "f4" or "i8" """
+        return self._store.value_type
+
+    @property
+    def lut(self) -> gfx.Buffer:
+        """Colormap colors followed by the NaN color, packed as RGBA8"""
+        return self._store.lut
+
+    @property
+    def steps(self) -> gfx.Buffer:
+        """Sorted packed keys of the values from which the colormap index increases by one"""
+        return self._store.steps
+
+    def setColormap(
+        self,
+        colormap: colors.Colormap,
+        data: numpy.ndarray,
+        dtype: numpy.dtype,
+        alpha: float,
+    ) -> None:
+        colormapColors = colormap.getNColors()
+        nbColors = len(colormapColors)
+        lutColors = numpy.empty((nbColors + 1, 4), dtype=numpy.uint8)
+        lutColors[:nbColors] = colormapColors
+        lutColors[nbColors] = colormap.getNaNColor().getRgb()
+        if alpha < 1.0:
+            lutColors[:, 3] = numpy.rint(lutColors[:, 3] * alpha)
+        if self._lutColors is None or not numpy.array_equal(lutColors, self._lutColors):
+            self._lutColors = lutColors
+            self._store.lut = gfx.Buffer(lutColors.view(numpy.uint32).ravel())
+
+        vmin, vmax = colormap.getColormapRange(data)
+        parameters = (
+            nbColors,
+            colormap.getNormalization(),
+            colormap.getGammaNormalizationParameter(),
+            vmin,
+            vmax,
+            dtype,
+        )
+        if parameters != self._stepsParameters:
+            self._stepsParameters = parameters
+            self._setSteps(colormap._getNormalizer(), nbColors, vmin, vmax, dtype)
+
+    def _setSteps(self, normalizer, nbColors: int, vmin: float, vmax: float, dtype):
+        shaderType = _shaderType(dtype)
+        indices = numpy.arange(nbColors, dtype=numpy.float32).reshape(-1, 1)
+
+        def lutIndex(values):
+            colored = cmap(values, indices, vmin, vmax, normalizer, (-1,))
+            return colored[:, 0].astype(numpy.int64)
+
+        def keysIndex(keys):
+            return lutIndex(_keysToValues(keys, shaderType))
+
+        sign = 1 << (8 * shaderType.itemsize - 1)
+        if dtype.kind == "f":
+            infinity = int(
+                numpy.array(numpy.inf, dtype=shaderType).view(f"u{shaderType.itemsize}")
+            )
+            bounds = numpy.array(
+                (sign - 1 - infinity, sign + infinity), dtype=numpy.uint64
+            )
+            nanIndex = lutIndex(numpy.array((numpy.nan,), dtype=shaderType))[0]
+        else:
+            info = numpy.iinfo(dtype)
+            offset = sign if dtype.kind == "i" else 0
+            bounds = numpy.array(
+                (info.min + offset, info.max + offset), dtype=numpy.uint64
+            )
+            nanIndex = -1
+        firstIndex, lastIndex = keysIndex(bounds)
+        if firstIndex < 0:
+            bounds[0] = _bisect(
+                lambda keys: keysIndex(keys) >= 0, bounds[:1], bounds[1:]
+            )[0]
+            firstIndex = keysIndex(bounds[:1])[0]
+
+        targets = numpy.arange(firstIndex + 1, lastIndex + 1)
+        steps = _bisect(
+            lambda keys: keysIndex(keys) >= targets,
+            numpy.full(len(targets), bounds[0]),
+            numpy.full(len(targets), bounds[1]),
+        )
+        packed = _packKeys(numpy.append(steps, bounds[:1]), shaderType)
+        self._store.steps = gfx.Buffer(packed.ravel())
+
+        uniforms = self.uniform_buffer.data
+        uniforms["domain_start"] = packed[-1]
+        uniforms["base_index"] = firstIndex
+        uniforms["nan_index"] = nbColors if nanIndex < 0 else nanIndex
+        uniforms["nb_steps"] = len(steps)
+        self.uniform_buffer.update_full()
+        self._store.value_type = f"{shaderType.kind}{shaderType.itemsize}"
+
+
+_COLORMAP_WGSL = """
+{$ include 'pygfx.std.wgsl' $}
+
+struct VertexInput {
+    @builtin(vertex_index) vertex_index : u32,
+};
+
+@vertex
+fn vs_main(in: VertexInput) -> Varyings {
+    let size = vec2<f32>(textureDimensions(t_img));
+    var positions = array<vec2<f32>, 4>(
+        vec2<f32>(size.x - 0.5, -0.5),
+        vec2<f32>(size.x - 0.5, size.y - 0.5),
+        vec2<f32>(-0.5, -0.5),
+        vec2<f32>(-0.5, size.y - 0.5),
+    );
+    var texcoords = array<vec2<f32>, 4>(
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let index = i32(in.vertex_index);
+
+    let data_pos = vec4<f32>(nonlinear_transform(vec3<f32>(positions[index], 0.0)), 1.0);
+    let world_pos = u_wobject.world_transform * data_pos;
+    let ndc_pos = u_stdinfo.projection_transform * u_stdinfo.cam_transform * world_pos;
+
+    var varyings: Varyings;
+    varyings.position = vec4<f32>(ndc_pos);
+    varyings.world_pos = vec3<f32>(world_pos.xyz);
+    varyings.elementIndex = u32(0);
+    varyings.texcoord = vec2<f32>(texcoords[index]);
+    return varyings;
+}
+
+fn key_less(a: vec2<u32>, b: vec2<u32>) -> bool {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+}
+
+fn lut_row(texel: vec4<u32>) -> u32 {
+    $$ if value_size == 8
+    var key = texel.yx;
+    $$ else
+    var key = vec2<u32>(texel.x, 0u);
+    $$ endif
+    $$ if value_kind == 'f'
+    let magnitude = key.x & 0x7fffffffu;
+    $$ if value_size == 8
+    if (magnitude > 0x7ff00000u || (magnitude == 0x7ff00000u && key.y != 0u)) {
+    $$ else
+    if (magnitude > 0x7f800000u) {
+    $$ endif
+        return u_material.nan_index;
+    }
+    if (key.x != magnitude) {
+        key = ~key;
+    } else {
+        key.x = key.x | 0x80000000u;
+    }
+    $$ elif value_kind == 'i'
+    key.x = key.x ^ 0x80000000u;
+    $$ endif
+    if (key_less(key, u_material.domain_start)) {
+        return arrayLength(&s_lut) - 1u;
+    }
+    var low = 0u;
+    var high = u_material.nb_steps;
+    while (low < high) {
+        let middle = (low + high) / 2u;
+        if (key_less(key, vec2<u32>(s_steps[2u * middle], s_steps[2u * middle + 1u]))) {
+            high = middle;
+        } else {
+            low = middle + 1u;
+        }
+    }
+    return u_material.base_index + low;
+}
+
+@fragment
+fn fs_main(varyings: Varyings) -> FragmentOutput {
+    {$ include 'pygfx.clipping_planes.wgsl' $}
+
+    let size = vec2<i32>(textureDimensions(t_img));
+    let pixel = min(vec2<i32>(varyings.texcoord.xy * vec2<f32>(size)), size - 1);
+    let texel = bitcast<vec4<u32>>(textureLoad(t_img, pixel, 0));
+    let color = unpack4x8unorm(s_lut[lut_row(texel)]);
+
+    do_alpha_test(color.a);
+
+    var out: FragmentOutput;
+    out.color = vec4<f32>(srgb2physical(color.rgb), color.a);
+
+    $$ if write_pick
+    out.pick = (
+        pick_pack(u32(u_wobject.global_id), 20) +
+        pick_pack(u32(varyings.texcoord.x * 4194303.0), 22) +
+        pick_pack(u32(varyings.texcoord.y * 4194303.0), 22)
+    );
+    $$ endif
+
+    return out;
+}
+"""
+
+
+@register_wgpu_render_function(gfx.Image, _ColormapMaterial)
+class _ColormapShader(BaseShader):
+    type = "render"
+
+    def __init__(self, wobject):
+        super().__init__(wobject)
+        valueType = wobject.material.value_type
+        self["value_kind"] = valueType[0]
+        self["value_size"] = int(valueType[1:])
+
+    def get_bindings(self, wobject, shared, scene):
+        bindings = {
+            0: Binding("u_stdinfo", "buffer/uniform", shared.uniform_buffer),
+            1: Binding("u_wobject", "buffer/uniform", wobject.uniform_buffer),
+            2: Binding("u_material", "buffer/uniform", wobject.material.uniform_buffer),
+            3: Binding(
+                "t_img",
+                "texture/auto",
+                GfxTextureView(wobject.geometry.grid),
+                wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
+            ),
+            4: Binding(
+                "s_lut",
+                "buffer/read_only_storage",
+                wobject.material.lut,
+                wgpu.ShaderStage.FRAGMENT,
+            ),
+            5: Binding(
+                "s_steps",
+                "buffer/read_only_storage",
+                wobject.material.steps,
+                wgpu.ShaderStage.FRAGMENT,
+            ),
+        }
+        self.define_bindings(0, bindings)
+        return {0: bindings}
+
+    def get_pipeline_info(self, wobject, shared):
+        return {
+            "primitive_topology": wgpu.PrimitiveTopology.triangle_strip,
+            "cull_mode": wgpu.CullMode.none,
+        }
+
+    def get_render_info(self, wobject, shared):
+        return {"indices": (4, 1)}
+
+    def get_code(self):
+        return _COLORMAP_WGSL
+
+
+_SCALAR_TEXTURE_FORMATS = {
+    numpy.dtype(numpy.uint8): "r8uint",
+    numpy.dtype(numpy.int8): "r8sint",
+    numpy.dtype(numpy.uint16): "r16uint",
+    numpy.dtype(numpy.int16): "r16sint",
+    numpy.dtype(numpy.uint32): "r32uint",
+    numpy.dtype(numpy.int32): "r32sint",
+    numpy.dtype(numpy.float16): "r16float",
+    numpy.dtype(numpy.float32): "r32float",
+    numpy.dtype(numpy.uint64): "rg32uint",
+    numpy.dtype(numpy.int64): "rg32uint",
+    numpy.dtype(numpy.float64): "rg32uint",
+}
+
+
 class _PygfxImageItem:
     """Manages pygfx scene objects for a single image."""
 
@@ -911,19 +1239,30 @@ class _PygfxImageItem:
         self._scalarShape = data.shape
 
         if colormap is not None:
-            rgba = colormap.applyToData(data)  # (H, W, 4) uint8
-        else:
-            # No colormap: autoscale to grayscale
-            finite = data[numpy.isfinite(data)]
-            vmin = float(finite.min()) if finite.size else 0.0
-            vmax = float(finite.max()) if finite.size else 1.0
-            if vmin >= vmax:
-                vmax = vmin + 1.0
-            gray = (numpy.clip((data - vmin) / (vmax - vmin), 0.0, 1.0) * 255).astype(
-                numpy.uint8
+            values = data.view(numpy.uint8) if data.dtype.kind == "b" else data
+            dtype = values.dtype.newbyteorder("=")
+            if dtype not in _SCALAR_TEXTURE_FORMATS:
+                dtype = numpy.dtype(numpy.float64)
+            values = numpy.ascontiguousarray(values, dtype=dtype)
+            if dtype.itemsize == 8:
+                values = values.view(numpy.uint32).reshape(values.shape + (2,))
+            material = self._setTexture(
+                values, _SCALAR_TEXTURE_FORMATS[dtype], colormapped=True
             )
-            rgba = numpy.dstack([gray, gray, gray, numpy.full_like(gray, 255)])
+            material.setColormap(colormap, data, dtype, alpha)
+            self._setTransform(origin, scale)
+            return
 
+        # No colormap: autoscale to grayscale
+        finite = data[numpy.isfinite(data)]
+        vmin = float(finite.min()) if finite.size else 0.0
+        vmax = float(finite.max()) if finite.size else 1.0
+        if vmin >= vmax:
+            vmax = vmin + 1.0
+        gray = (numpy.clip((data - vmin) / (vmax - vmin), 0.0, 1.0) * 255).astype(
+            numpy.uint8
+        )
+        rgba = numpy.dstack([gray, gray, gray, numpy.full_like(gray, 255)])
         self._uploadRGBA(rgba, origin, scale, alpha)
 
     def _buildRGBA(self, data, origin, scale, alpha):
@@ -948,18 +1287,41 @@ class _PygfxImageItem:
             rgba = rgba.copy()  # Do not modify caller's array
             rgba[:, :, 3] = numpy.rint(rgba[:, :, 3] * alpha).astype(numpy.uint8)
 
-        if self._imageObj is None:
-            geom = gfx.Geometry(grid=gfx.Texture(rgba, dim=2))
+        self._setTexture(rgba, "rgba8unorm", colormapped=False)
+        self._setTransform(origin, scale)
+
+    def _setTexture(self, data, format, colormapped):
+        """Upload the image texture, creating the image object if needed.
+
+        :returns: The material of the image object
+        """
+        image = self._imageObj
+        if image is not None and colormapped == isinstance(
+            image.material, _ColormapMaterial
+        ):
+            grid = image.geometry.grid
+            if grid.format == format and grid.size[:2] == data.shape[1::-1]:
+                grid.set_data(data)
+            else:
+                image.geometry.grid = gfx.Texture(data, dim=2, format=format)
+            return image.material
+
+        if image is not None:
+            self.group.remove(image)
+        if colormapped:
+            material = _material(_ColormapMaterial)
+        else:
             # uint8 textures are sampled as unorm and scaled by 255 in the
             # shader, so contrast limits must match the uint8 range
-            mat = _material(
+            material = _material(
                 gfx.ImageBasicMaterial, interpolation="nearest", clim=(0, 255)
             )
-            self._imageObj = gfx.Image(geom, mat)
-            self.group.add(self._imageObj)
-        else:
-            self._imageObj.geometry.grid.set_data(rgba)
+        geometry = gfx.Geometry(grid=gfx.Texture(data, dim=2, format=format))
+        self._imageObj = gfx.Image(geometry, material)
+        self.group.add(self._imageObj)
+        return material
 
+    def _setTransform(self, origin, scale):
         ox, oy = origin
         sx, sy = scale
         # pygfx centers texels on integer coordinates (quad spans

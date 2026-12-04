@@ -3386,3 +3386,113 @@ def test_data_range_ignores_added_hidden_item(qapp: qt.QApplication) -> None:
     assert plot.getDataRange().x == (0, 1)
     plot.setAttribute(qt.Qt.WA_DeleteOnClose)
     plot.close()
+
+
+inf, nan = numpy.inf, numpy.nan
+
+_COLORMAP_COLORS = numpy.array(
+    (
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (255, 255, 0),
+        (0, 255, 255),
+        (128, 0, 0),
+        (0, 128, 0),
+        (0, 0, 128),
+    ),
+    dtype=numpy.uint8,
+)
+
+
+@pytest.mark.parametrize("plotWidget", ("pygfx",), indirect=True)
+@pytest.mark.parametrize(
+    "normalization, dtype, values, vmin, vmax",
+    [
+        ("linear", "f4", (-inf, 0, 1, 1.5, 2, 4.5, 8.5, 9, 10, inf, nan), 1, 9),
+        ("linear", "f8", (-inf, 0, 1, 1.5, 2, 4.5, 8.5, 9, 10, inf, nan), 1, 9),
+        ("linear", ">f4", (-inf, 0, 1, 1.5, 2, 4.5, 8.5, 9, 10, inf, nan), 1, 9),
+        ("linear", "f2", (-inf, 0, 0.5, 1.5, 7.5, 8, inf, nan), 0, 8),
+        ("linear", "u1", (0, 10, 15, 20, 25, 85, 90, 255), 10, 90),
+        ("linear", "i1", (-128, -40, -35, -30, 0, 35, 40, 127), -40, 40),
+        ("linear", "u2", (0, 1000, 1500, 2000, 8500, 9000, 65535), 1000, 9000),
+        ("linear", ">u2", (0, 1000, 1500, 2000, 8500, 9000, 65535), 1000, 9000),
+        (
+            "linear",
+            "i2",
+            (-32768, -4000, -3500, -3000, 0, 3500, 4000, 32767),
+            -4000,
+            4000,
+        ),
+        ("linear", "u4", (0, 1e9, 1.5e9, 2e9, 4294967295), 1e9, 4e9),
+        ("linear", "i4", (-(2**31), -1e9, 0, 1e9, 2**31 - 1), -2e9, 2e9),
+        ("linear", "i8", (-(2**41), -(2**39), 0, 2**39, 2**41), -(2**40), 2**40),
+        ("linear", "u8", (0, 2**39, 2**40, 2**41), 2**38, 2**41),
+        ("linear", "?", (False, True), 0, 1),
+        ("linear", "f4", (nan, 1, 2.5, 5.5, 9), None, None),
+        ("linear", "u2", (15075, 30050, 45025), 100, 60000),
+        ("linear", "f4", (0.175, 0.25, 0.325, 0.4, 0.475, 0.55, 0.625), 0.1, 0.7),
+        ("log", "f4", (10, 100, 1e3, 1e4, 1e5, 1e6, 1e7), 1, 1e8),
+        (
+            "linear",
+            "f8",
+            (numpy.nextafter(0.25, 0), 0.25, numpy.nextafter(0.4, 0), 0.4),
+            0.1,
+            0.7,
+        ),
+        ("linear", "i8", (2**40 - 1, 2**40, 2**41 - 1, 2**41), 0, 2**43),
+        (
+            "log",
+            "f4",
+            (-inf, -1, -0.0, 0, 0.5, 1, 10**0.5, 10**3.5, 10**7.5, 1e8, 1e9, inf, nan),
+            1,
+            1e8,
+        ),
+        (
+            "sqrt",
+            "f4",
+            (-inf, -1, -0.0, 0, 0.25, 6.25, 56.25, 64, 100, inf, nan),
+            0,
+            64,
+        ),
+        (
+            "arcsinh",
+            "f4",
+            (-inf, -20, -10, -1, -0.2, 0.01, 0.2, 1, 10, 20, inf, nan),
+            -10,
+            10,
+        ),
+        ("arcsinh", "f4", (-inf, -1e20, -1e10, 1e10, 1e20, inf, nan), -1e30, 1e30),
+        ("gamma", "f4", (-inf, -1, 0, 0.1, 0.6, 0.9, 1, 2, inf, nan), 0, 1),
+        ("gamma", "f4", (-inf, -1, 1, 2, inf, nan), 1, 1),
+    ],
+)
+@pytest.mark.parametrize("alpha", (1.0, 0.5))
+def test_image_colormap(
+    qapp, plotWidget: PlotWidget, normalization, dtype, values, vmin, vmax, alpha
+):
+    """Colormapped image pixels match the colors of Colormap.applyToData"""
+    colormap = Colormap(
+        colors=_COLORMAP_COLORS, normalization=normalization, vmin=vmin, vmax=vmax
+    )
+    colormap.setNaNColor((255, 0, 255))
+    data = numpy.array((values,), dtype=dtype)
+    plotWidget.addImage(data, legend="colormapped", colormap=colormap)
+    plotWidget.addImage(colormap.applyToData(data), legend="rgba", origin=(0, 1))
+    for item in plotWidget.getAllImages():
+        item.setAlpha(alpha)
+    plotWidget.resetZoom()
+
+    buffer = io.BytesIO()
+    plotWidget.saveGraph(buffer, fileFormat="png")
+    image = convertQImageToArray(qt.QImage.fromData(buffer.getvalue(), "png"))
+    ratio = image.shape[1] / plotWidget.getWidgetHandle().width()
+
+    def pixelColor(x, y):
+        px, py = plotWidget.dataToPixel(x, y)
+        return image[int(py * ratio), int(px * ratio)]
+
+    for column in range(len(values)):
+        assert numpy.array_equal(
+            pixelColor(column + 0.5, 0.5), pixelColor(column + 0.5, 1.5)
+        ), f"value {values[column]}"
