@@ -33,7 +33,7 @@ import logging
 import datetime as dt
 import numpy
 
-from .utils import Range, ensureAspectRatio, findDimToKeep
+from ._utils import Range, ensureAspectRatio, findDimToKeep
 from ... import qt
 
 # First of all init matplotlib and set its backend
