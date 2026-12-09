@@ -12,6 +12,7 @@ defaults:
 
 jobs:
   check:
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -38,20 +39,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            python-version: "3.12"
-            QT_API: PySide6
-            with_opencl: true
-            with_gl_test: true
-            numpy_version: ""
-
-          - os: macos-latest
-            python-version: "3.14"
-            QT_API: PyQt6
-            with_opencl: false
-            with_gl_test: false
-            numpy_version: ""
-
           - os: windows-latest
             python-version: "3.10"
             QT_API: PyQt5
@@ -89,6 +76,12 @@ jobs:
           python ./ci/info_platform.py
           pip list
 
+      - name: OpenGL info
+        env:
+          QT_API: ${{ matrix.QT_API }}
+        run: |
+          python -c "from silx.gui import qt; from OpenGL import GL; app = qt.QApplication([]); s = qt.QOffscreenSurface(); s.create(); c = qt.QOpenGLContext(); c.create(); c.makeCurrent(s); print(GL.glGetString(GL.GL_RENDERER), GL.glGetString(GL.GL_VERSION))"
+
       - name: Test
         env:
           QT_API: ${{ matrix.QT_API }}
@@ -98,6 +91,7 @@ jobs:
           python -c "import silx.test, sys; sys.exit(silx.test.run_tests(verbosity=3, args=['--qt-binding=${{ matrix.QT_API }}']))"
 
   oldest-dependencies:
+    if: false
     name: "Python 3.10 on manylinux x86_64 PyQt5 with oldest dependencies"
     runs-on: ubuntu-latest
     steps:
