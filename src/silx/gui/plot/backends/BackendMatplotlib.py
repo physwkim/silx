@@ -31,6 +31,7 @@ __date__ = "21/12/2018"
 from typing import Literal
 import logging
 import datetime as dt
+import numbers
 import numpy
 
 from ._utils import Range, ensureAspectRatio, findDimToKeep
@@ -55,6 +56,7 @@ from matplotlib.ticker import Formatter, Locator
 from matplotlib.tri import Triangulation
 from matplotlib.collections import TriMesh
 from matplotlib import path as mpath
+from matplotlib.transforms import Affine2D
 
 from . import BackendBase
 from .. import items
@@ -246,6 +248,10 @@ class NiceAutoDateFormatter(Formatter):
 class _PickableContainer(Container):
     """Artists container with a :meth:`contains` method"""
 
+    _MARKER_PICK_RADIUS_FACTOR = 5
+    _MARKER_PICK_REACH_EPSILON = 1
+    _MARKER_PICK_DEFAULT_DPI = 72
+
     def __init__(self, *args, **kwargs):
         Container.__init__(self, *args, **kwargs)
         self.__zorder = None
@@ -283,10 +289,80 @@ class _PickableContainer(Container):
         """
         # Goes through children from front to back and return first picked one.
         for child in reversed(self.get_children()):
-            picked, info = child.contains(mouseevent)
+            if isinstance(child, PathCollection):
+                picked, info = self._markersContain(child, mouseevent)
+            else:
+                picked, info = child.contains(mouseevent)
             if picked:
                 return picked, info
         return False, {}
+
+    def _markersContain(self, markers, mouseevent):
+        """Same as PathCollection.contains, which tests each marker and is
+        slow for many markers: only the markers around the mouse are tested.
+        """
+        paths = markers.get_paths()
+        transforms = markers.get_transforms()
+        sizes = markers.get_sizes()
+        if (
+            len(paths) != 1
+            or len(transforms) != 1
+            or len(sizes) != 1
+            or markers.have_units()
+        ):
+            return markers.contains(mouseevent)
+
+        if len(paths[0].vertices) == 0:
+            return False, {}  # No marker, e.g., marker=""
+
+        # Same pick radius as PathCollection.contains
+        picker = markers.get_picker()
+        if isinstance(picker, numbers.Number) and picker is not True:
+            pickradius = float(picker)
+        else:
+            pickradius = markers.get_pickradius()
+
+        offsets = markers.get_offsets()
+        centers = markers.get_offset_transform().transform(offsets)
+        # Marker size in pixels, with the pick radius around it,
+        # which goes further at sharp corners
+        markerTransform = Affine2D(transforms[0]) + markers.get_transform()
+        vertices = markerTransform.transform(paths[0].vertices)
+        reach = (
+            numpy.nanmax(numpy.abs(vertices))
+            + self._MARKER_PICK_RADIUS_FACTOR * max(pickradius, 0)
+            + self._MARKER_PICK_REACH_EPSILON
+        )
+        with numpy.errstate(invalid="ignore"):
+            around = numpy.flatnonzero(
+                (numpy.abs(centers[:, 0] - mouseevent.x) <= reach)
+                & (numpy.abs(centers[:, 1] - mouseevent.y) <= reach)
+            )
+        if len(around) == 0:
+            return False, {}
+
+        aroundMarkers = PathCollection(
+            paths,
+            offsets=offsets[around],
+            offset_transform=markers.get_offset_transform(),
+            pickradius=pickradius,
+        )
+        aroundMarkers.set_transform(markers.get_transform())
+        # Use the same marker size as the last draw (which is used for reach),
+        # dpi can have changed since then: retrieve dpi from transforms
+        scale = transforms[0][0, 0]
+        dpi = (
+            self._MARKER_PICK_DEFAULT_DPI * scale / numpy.sqrt(sizes[0])
+            if sizes[0] > 0
+            else self._MARKER_PICK_DEFAULT_DPI
+        )
+        aroundMarkers.set_sizes(sizes, dpi)
+        if not numpy.allclose(aroundMarkers.get_transforms(), transforms):
+            return markers.contains(mouseevent)  # Not the expected transforms
+        picked, info = aroundMarkers.contains(mouseevent)
+        if not picked:
+            return False, {}
+        return True, {"ind": around[info["ind"]]}
 
 
 class _TextWithOffset(Text):
@@ -1590,28 +1666,66 @@ class BackendMatplotlibQt(BackendMatplotlib, FigureCanvasQTAgg):
         mouseEvent.xdata, mouseEvent.ydata = self.pixelToData(
             x, y, axis="left" if item.axes is self.ax else "right"
         )
-        picked, info = item.contains(mouseEvent)
+        if isinstance(item, TriMesh):
+            return self._pickTriMesh(item, mouseEvent)
 
+        picked, info = item.contains(mouseEvent)
         if not picked:
             return None
+        return info.get("ind", ())  # Returns indices if any
 
-        elif isinstance(item, TriMesh):
-            # Convert selected triangle to data point indices
-            triangulation = item._triangulation
-            indices = triangulation.get_masked_triangles()[info["ind"][0]]
+    def _pickTriMesh(self, item, mouseEvent):
+        """Returns the indices of the points of the triangle under the mouse.
 
-            # Sort picked triangle points by distance to mouse
-            # from furthest to closest to put closest point last
-            # This is to be somewhat consistent with last scatter point
-            # being the top one.
-            xdata, ydata = self.pixelToData(x, y, axis="left")
-            dists = (triangulation.x[indices] - xdata) ** 2 + (
-                triangulation.y[indices] - ydata
-            ) ** 2
-            return indices[numpy.flip(numpy.argsort(dists), axis=0)]
+        The aim, compared to matplotlib, is to test all triangles at once.
 
-        else:  # Returns indices if any
-            return info.get("ind", ())
+        :returns: Indices of the triangle points sorted from furthest to
+            closest to the mouse, or None if no triangle is picked
+        """
+        triangulation = item._triangulation
+        triangles = triangulation.get_masked_triangles()
+        transform = item.get_transform()
+        x, y = mouseEvent.x, mouseEvent.y
+
+        # Test in display coordinates, where triangle edges are straight lines
+        with numpy.errstate(invalid="ignore", divide="ignore"):
+            points = transform.transform(
+                numpy.column_stack((triangulation.x, triangulation.y))
+            )
+        xCorners = points[:, 0][triangles]
+        yCorners = points[:, 1][triangles]
+
+        # Inside a triangle, the point is on the same side of its 3 edges
+        leftOfAllEdges = numpy.ones(len(triangles), dtype=bool)
+        rightOfAllEdges = numpy.ones(len(triangles), dtype=bool)
+        # Loop over the 3 edges of the triangles
+        for first_corner, second_corner in ((0, 1), (1, 2), (2, 0)):
+            # Cross product of first_corner->second_corner and first_corner->mouse:
+            # > 0 if the mouse is left of the edge
+            crossProducts = (xCorners[:, second_corner] - xCorners[:, first_corner]) * (
+                y - yCorners[:, first_corner]
+            ) - (yCorners[:, second_corner] - yCorners[:, first_corner]) * (
+                x - xCorners[:, first_corner]
+            )
+            leftOfAllEdges &= crossProducts >= 0
+            rightOfAllEdges &= crossProducts <= 0
+
+        # Accept both cases, since the triangle corners can be listed in either order
+        pickedTriangles = numpy.flatnonzero(leftOfAllEdges | rightOfAllEdges)
+        if len(pickedTriangles) == 0:
+            return None
+
+        # Convert selected triangle to data point indices
+        indices = triangles[pickedTriangles[0]]
+
+        # Sort picked triangle points by distance to mouse
+        # from furthest to closest to put closest point last
+        # This is to be somewhat consistent with last scatter point
+        # being the top one.
+        dists = (triangulation.x[indices] - mouseEvent.xdata) ** 2 + (
+            triangulation.y[indices] - mouseEvent.ydata
+        ) ** 2
+        return indices[numpy.flip(numpy.argsort(dists), axis=0)]
 
     # replot control
 

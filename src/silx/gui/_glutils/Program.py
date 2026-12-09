@@ -55,6 +55,8 @@ class Program:
         array attached to it in order for the rendering to occur....
     """
 
+    _lastProgramAttributeLocations = weakref.WeakKeyDictionary()
+
     def __init__(self, vertexShader, fragmentShader, attrib0="position"):
         self._vertexShader = vertexShader
         self._fragmentShader = fragmentShader
@@ -159,6 +161,11 @@ class Program:
                 )
 
         gl.glUseProgram(self.program)
+
+        # Ensure all previously enabled attributes are disabled
+        for location in self._lastProgramAttributeLocations.get(glcontext, set()):
+            gl.glDisableVertexAttribArray(location)
+        self._lastProgramAttributeLocations[glcontext] = set(self.attributes.values())
 
     def setUniformMatrix(self, name, value, transpose=True, safe=False):
         """Wrap glUniformMatrix[2|3|4]fv

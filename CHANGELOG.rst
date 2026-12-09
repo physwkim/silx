@@ -37,11 +37,15 @@ Release Notes
 * `silx.opencl.codec.bitshuffle_lz4`: Fixed `BitshuffleLz4.decompress` returning wrong values for 64-bit data that uses its high bits (e.g. `float64` and large integers) (`Issue #4661 <https://github.com/silx-kit/silx/issues/4661>`_)
 * `silx.gui.plot3d`: Fixed the camera reset not being applied on the first display of a scene (`Issue #2650 <https://github.com/silx-kit/silx/issues/2650>`_)
 * `silx.gui.plot3d`: Fixed scatter symbols not being clipped by a clip plane (`Issue #2137 <https://github.com/silx-kit/silx/issues/2137>`_)
+* `silx.gui.plot3d`: Fixed mouse click not detected on an object under the orientation indicator (`Issue #2361 <https://github.com/silx-kit/silx/issues/2361>`_)
 * `silx.gui.data`: Fixed error when displaying NXdata scatters with errors and units
 * `silx.io.nxdata.parse.NXdata`: New property `axes_errors` to get all axes errors (`None` if there is none)
 * `silx.gui.dialog.DataFileDialog`, `silx.gui.dialog.ImageFileDialog`: Fixed `hasPendingEvents` returning `False` while the directory of an HDF5 file loads after going to its parent directory (`Issue #4884 <https://github.com/silx-kit/silx/issues/4884>`_)
 * `silx.gui.plot.tools.profile`: Fixed a closed profile window reopening when a profile computation finishes after it was closed (`PR #4893 <https://github.com/silx-kit/silx/pull/4893>`_)
 * `silx.gui.plot.tools.profile`: Profile windows use the backend of the profiled plot instead of the default backend (`PR #4899 <https://github.com/silx-kit/silx/pull/4899>`_)
+* `silx.gui.plot.tools.profile`: Fixed image profiles being recomputed on every pan and zoom (`PR #4898 <https://github.com/silx-kit/silx/pull/4898>`_)
+* `silx.gui.plot.items.ImageData`, `silx.gui.plot.items.ImageDataAggregated`: Fixed `setData` copying the data twice with `copy=True` and once with `copy=False` (`PR #4902 <https://github.com/silx-kit/silx/pull/4902>`_)
+* `silx.gui.plot.PlotWidget`: Fixed picking of the filled area of curves (`Issue #3406 <https://github.com/silx-kit/silx/issues/3406>`_)
 
 3.1.2: 2026/09/03
 -----------------
